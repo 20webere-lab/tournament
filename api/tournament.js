@@ -21,8 +21,8 @@
    every Node version. That is what keeps this working on a bare function
    with no package.json to version-rot. ------------------------------------ */
 'use strict';
-const https = require('https');
-const T     = require('../core.js');           // UMD -> module.exports
+import https from 'https';
+import T from '../core.js';                   // UMD CJS default -> the core API
 
 const DB_KEY   = 'tournament:doc';         // the shared state document
 const LOCK_KEY = 'tournament:lock';        // short write lock (create/replace)
@@ -171,7 +171,7 @@ async function handler(req, res) {
 // body with the message and stack. Otherwise it becomes Vercel's opaque
 // FUNCTION_INVOCATION_FAILED page, which tells us nothing. This turns the live
 // endpoint into an oracle we can actually read with curl.
-exports.handler = async function (req, res) {
+export default async function (req, res) {
   try {
     return await handler(req, res);
   } catch (e) {
