@@ -16,7 +16,7 @@
    All read-only and side-effect free. ----------------------------------------------------------- */
 'use strict';
 
-exports.handler = function (req, res) {
+export default function handler(req, res) {
   var body;
   try {
     body = {
