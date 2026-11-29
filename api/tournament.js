@@ -28,9 +28,14 @@ const DB_KEY   = 'tournament:doc';         // the shared state document
 const LOCK_KEY = 'tournament:lock';        // short write lock (create/replace)
 
 // Reply through Vercel's response object (res.status().json()). No `Response`
-// global required — works on any Node runtime.
+// global required — works on any Node runtime. The Cache-Control header is
+// best-effort: some runtimes expose res.set(), others don't, and it is not
+// load-bearing for correctness (clients re-GET), so a missing .set must never
+// block the body from being sent.
 function send(res, status, body) {
-  res.status(status).set('Cache-Control', 'no-store').json(body);
+  res.status(status);
+  try { res.set('Cache-Control', 'no-store'); } catch (e) { /* .set unavailable */ }
+  res.json(body);
 }
 
 // Minimal Upstash Redis REST client over Node's built-in `https` (GET / SET /
@@ -96,7 +101,7 @@ function applyOp(state, op) {
   }
 }
 
-exports.handler = async function (req, res) {
+async function handler(req, res) {
   // --- GET: read the current shared state (or 202 while someone is creating) ---
   if (req.method === 'GET') {
     try {
@@ -158,5 +163,22 @@ exports.handler = async function (req, res) {
     return send(res, 500, { ok: false, error: (e && e.message) || 'internal error' });
   } finally {
     try { await redis(['DEL', LOCK_KEY]); } catch (e) { /* lock auto-expires */ }
+  }
+}
+
+// Wrap the real handler so that ANY error escaping the per-method try/catch
+// blocks — including one thrown inside send() — is surfaced as a readable JSON
+// body with the message and stack. Otherwise it becomes Vercel's opaque
+// FUNCTION_INVOCATION_FAILED page, which tells us nothing. This turns the live
+// endpoint into an oracle we can actually read with curl.
+exports.handler = async function (req, res) {
+  try {
+    return await handler(req, res);
+  } catch (e) {
+    try {
+      res.status(500).json({ ok: false, error: (e && e.message) || String(e), stack: (e && e.stack) || null });
+    } catch (e2) {
+      try { res.status(500).end(); } catch (e3) { /* response may already be gone */ }
+    }
   }
 };
