@@ -15,40 +15,58 @@
    card). Credentials come from Vercel env vars — UPSTASH_REDIS_REST_URL and
    UPSTASH_REDIS_REST_TOKEN — and never live in this repo.
 
-   Upstash is reached over its plain REST API (global fetch), so there are ZERO
-   npm dependencies: Vercel installs nothing and there is no package.json to
-   version-rot. ---------------------------------------------------------------- */
+   ZERO npm dependencies. The Node.js runtime is not guaranteed to expose the
+   Web globals (fetch / Response), so we reach Upstash with Node's built-in
+   `https` module and reply through Vercel's `res` object — both present on
+   every Node version. That is what keeps this working on a bare function
+   with no package.json to version-rot. ------------------------------------ */
 'use strict';
-const T = require('../core.js');           // UMD -> module.exports
+const https = require('https');
+const T     = require('../core.js');           // UMD -> module.exports
 
 const DB_KEY   = 'tournament:doc';         // the shared state document
 const LOCK_KEY = 'tournament:lock';        // short write lock (create/replace)
 
-function json(status, body) {
-  return new Response(JSON.stringify(body), {
-    status: status,
-    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
-  });
+// Reply through Vercel's response object (res.status().json()). No `Response`
+// global required — works on any Node runtime.
+function send(res, status, body) {
+  res.status(status).set('Cache-Control', 'no-store').json(body);
 }
 
-// Minimal Upstash Redis REST client (GET / SET / DEL is all we need).
-async function redis(command, options) {
+// Minimal Upstash Redis REST client over Node's built-in `https` (GET / SET /
+// DEL is all we need). Resolves to the `result` field (or null), rejects on
+// transport error or a Redis-level error object.
+function redis(command, options) {
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const tok = process.env.UPSTASH_REDIS_REST_TOKEN;
   if (!url || !tok) throw new Error('Upstash not configured');
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': 'Bearer ' + tok
-    },
-    body: JSON.stringify(options ? { command: command, options: options } : { command: command })
+  const payload = JSON.stringify(options ? { command: command, options: options } : { command: command });
+  const target  = new URL(url);
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      hostname: target.hostname,
+      path: target.pathname + target.search,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + tok,
+        'Content-Length': Buffer.byteLength(payload)
+      }
+    }, (resp) => {
+      let data = '';
+      resp.on('data', (chunk) => { data += chunk; });
+      resp.on('end', () => {
+        let body;
+        try { body = JSON.parse(data); }
+        catch (e) { reject(new Error('bad response from Upstash')); return; }
+        if (body && body.error) { reject(new Error(body.error)); return; }
+        resolve(body ? body.result : null);
+      });
+    });
+    req.on('error', (e) => reject(e));
+    req.write(payload);
+    req.end();
   });
-  let body;
-  try { body = await res.json(); }
-  catch (e) { throw new Error('bad response from Upstash'); }
-  if (body && body.error) throw new Error(body.error);
-  return body ? body.result : null;
 }
 
 // Run ONE action through the shared core. `state` is mutated in place (the
@@ -84,28 +102,28 @@ exports.handler = async function (req, res) {
     try {
       const raw = await redis(['GET', DB_KEY]);
       if (raw !== null && raw !== undefined) {
-        return json(200, { ok: true, state: JSON.parse(raw) });
+        return send(res, 200, { ok: true, state: JSON.parse(raw) });
       }
       // No doc yet. If a create is in flight, tell the client to wait a beat;
       // otherwise the client is free to be the first writer (see POST).
       const lock = await redis(['GET', LOCK_KEY]);
       if (lock !== null && lock !== undefined) {
-        return json(202, { ok: false, creating: true, retryAfterMs: 1000 });
+        return send(res, 202, { ok: false, creating: true, retryAfterMs: 1000 });
       }
-      return json(202, { ok: false, empty: true, retryAfterMs: 1000 });
+      return send(res, 202, { ok: false, empty: true, retryAfterMs: 1000 });
     } catch (e) {
-      return json(503, { ok: false, error: (e && e.message) || 'store unavailable' });
+      return send(res, 503, { ok: false, error: (e && e.message) || 'store unavailable' });
     }
   }
 
   // --- POST: apply one action under a short write lock --------------------------
   if (req.method !== 'POST') {
-    return json(405, { ok: false, error: 'method not allowed' });
+    return send(res, 405, { ok: false, error: 'method not allowed' });
   }
   let op;
   try { op = (req.body && req.body.op) ? req.body.op : null; }
-  catch (e) { return json(400, { ok: false, error: 'bad request body' }); }
-  if (!op || !op.op) return json(400, { ok: false, error: 'missing action' });
+  catch (e) { return send(res, 400, { ok: false, error: 'bad request body' }); }
+  if (!op || !op.op) return send(res, 400, { ok: false, error: 'missing action' });
 
   // Acquire a 5s lock so two first-writers can't clobber each other.
   const token = (Math.random().toString(36).slice(2) + Date.now().toString(36));
@@ -113,10 +131,10 @@ exports.handler = async function (req, res) {
   try {
     got = await redis(['SET', LOCK_KEY, token], { nx: true, px: 5000 });
   } catch (e) {
-    return json(503, { ok: false, error: (e && e.message) || 'store unavailable' });
+    return send(res, 503, { ok: false, error: (e && e.message) || 'store unavailable' });
   }
   if (got !== 'OK') {
-    return json(429, { ok: false, error: 'busy, retry', retryAfterMs: 1000 });
+    return send(res, 429, { ok: false, error: 'busy, retry', retryAfterMs: 1000 });
   }
 
   try {
@@ -129,15 +147,15 @@ exports.handler = async function (req, res) {
       // Map core's "already decided" to a 409 so clients can tell it apart from
       // a real error; everything else is a 400.
       const code = out.code || (/already decided/.test(out.res.error) ? 409 : 400);
-      return json(code, { ok: false, error: out.res.error });
+      return send(res, code, { ok: false, error: out.res.error });
     }
 
     const finalState = out.fresh || state;
     finalState.rev = (state && state.rev) ? state.rev + 1 : 1;
     await redis(['SET', DB_KEY, JSON.stringify(finalState)]);
-    return json(200, { ok: true, state: finalState, rev: finalState.rev });
+    return send(res, 200, { ok: true, state: finalState, rev: finalState.rev });
   } catch (e) {
-    return json(500, { ok: false, error: (e && e.message) || 'internal error' });
+    return send(res, 500, { ok: false, error: (e && e.message) || 'internal error' });
   } finally {
     try { await redis(['DEL', LOCK_KEY]); } catch (e) { /* lock auto-expires */ }
   }
