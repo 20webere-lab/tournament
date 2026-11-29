@@ -1,42 +1,60 @@
 /* =========================================================================
-   api/ping.js — a minimal diagnostic endpoint, deliberately free of every
-   thing the real function uses (no core.js require, no Upstash, no res.set).
+   api/ping.js — a minimal, RUNTIME-PROOF diagnostic endpoint.
 
-   Purpose: it lives in the SAME Vercel project / build / runtime as
-   api/tournament.js. Comparing the two endpoints isolates the failure:
+   It lives in the SAME Vercel project / build as api/tournament.js. Two jobs:
 
-     /api/ping 200  +  /api/tournament 500   =>  the platform works, the bug
-                                                 is in the tournament function
-     /api/ping 500  (opaque)                  =>  the problem is the build or
-                                                 Vercel project config, not us
+     1. Proving the platform works at all. It answers with ONLY the most
+        primitive response primitives that exist on every possible Vercel
+        runtime (raw Node ServerResponse, an Express-like res, OR an Edge/Web
+        Request/Response), so a "works or not" verdict is independent of which
+        of those it is.
 
-   It also reports the runtime facts we've been guessing about: the Node
-   version, which Web globals exist, whether the Vercel res object exposes
-   .status/.set/.json, and whether the Upstash env vars are set. All
-   read-only and side-effect free. ---------------------------------------------------------------- */
+     2. Reporting the ground truth we've been guessing about: which Node
+        version, which Web globals exist, and — crucially — which methods the
+        `res` object actually exposes (.status/.json vs .statusCode/.end).
+
+   All read-only and side-effect free. ----------------------------------------------------------- */
 'use strict';
 
-exports.handler = async function (req, res) {
-  const body = {
-    ping: 'pong',
-    ok: true,
-    node: process.version,
-    platform: process.platform,
-    hasFetch: (typeof fetch),
-    hasResponse: (typeof Response),
-    hasURL: (typeof URL),
-    res: {
-      status: (typeof res.status),
-      set: (typeof res.set),
-      json: (typeof res.json),
-      end: (typeof res.end)
-    },
-    env: {
-      UPSTASH_REDIS_REST_URL: (process.env.UPSTASH_REDIS_REST_URL ? 'set' : 'unset'),
-      UPSTASH_REDIS_REST_TOKEN: (process.env.UPSTASH_REDIS_REST_TOKEN ? 'set' : 'unset')
-    }
-  };
+exports.handler = function (req, res) {
+  var body;
+  try {
+    body = {
+      ok: true,
+      node: (typeof process !== 'undefined' && process.version) || 'no-process',
+      platform: (typeof process !== 'undefined' && process.platform) || 'n/a',
+      hasFetch: (typeof fetch),
+      hasResponse: (typeof Response),
+      hasRequest: (typeof Request),
+      hasURL: (typeof URL),
+      reqType: Object.prototype.toString.call(req),
+      resApi: {
+        statusCode: (typeof res.statusCode),
+        status:     (typeof res.status),
+        json:       (typeof res.json),
+        set:        (typeof res.set),
+        setHeader:  (typeof res.setHeader),
+        end:        (typeof res.end)
+      },
+      env: {
+        UPSTASH_REDIS_REST_URL:    (typeof process !== 'undefined' && process.env && process.env.UPSTASH_REDIS_REST_URL)    ? 'set' : 'unset',
+        UPSTASH_REDIS_REST_TOKEN:  (typeof process !== 'undefined' && process.env && process.env.UPSTASH_REDIS_REST_TOKEN)  ? 'set' : 'unset'
+      }
+    };
+  } catch (e) {
+    body = { ok: false, error: String(e), message: (e && e.message) || String(e) };
+  }
+  var text = JSON.stringify(body);
 
-  // Use ONLY the two most fundamental res methods. No .set(), no Response.
-  res.status(200).json(body);
+  // Case A: Edge / Web runtime — no `res`, but a `Response` global. Return it.
+  if ((typeof res === 'undefined' || res === null) && typeof Response === 'function') {
+    return new Response(text, { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  // Case B: Node runtime — raw ServerResponse OR Express-like res. Only these
+  // three primitives are guaranteed present on both. If even these fail, the
+  // runtime is something we didn't anticipate and the error below says so.
+  try { res.statusCode = 200; } catch (e) { /* res.statusCode not settable */ }
+  try { if (typeof res.setHeader === 'function') res.setHeader('Content-Type', 'application/json'); } catch (e) {}
+  res.end(text);
 };
